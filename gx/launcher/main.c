@@ -27,6 +27,7 @@
 #include <sys/stat.h>
 #include "../keys.h"
 #include "../version.h"
+#include "../lang.h"
 #include "update.h"
 
 #define W 1280
@@ -192,7 +193,18 @@ static void line(float x0, float y0, float x1, float y1, float t, u32 c)
 /* ---------- text ---------- */
 
 static FT_Library ft;
-static FT_Face face;
+static FT_Face face, cjk_face;
+
+/* The face that can draw cp. FT_Load_Char() succeeds with a .notdef glyph
+ * for missing characters, so check the index first. */
+static FT_Face face_for(u32 cp)
+{
+	if (FT_Get_Char_Index(face, cp) && !FT_Load_Char(face, cp, FT_LOAD_RENDER))
+		return face;
+	if (cjk_face && FT_Get_Char_Index(cjk_face, cp) && !FT_Load_Char(cjk_face, cp, FT_LOAD_RENDER))
+		return cjk_face;
+	return NULL;
+}
 
 struct glyph {
 	int size;
@@ -200,7 +212,8 @@ struct glyph {
 	int w, h, left, top, adv;
 	unsigned char *bits;
 };
-#define GLYPHS 1024
+/* One entry per (codepoint, size); Chinese needs a few thousand. */
+#define GLYPHS 4096
 static struct glyph glyphs[GLYPHS];
 
 static struct glyph *glyph(u32 cp, int size)
@@ -214,19 +227,23 @@ static struct glyph *glyph(u32 cp, int size)
 			return g;
 		if (!g->size) {
 			FT_Set_Pixel_Sizes(face, 0, size);
-			if (FT_Load_Char(face, cp, FT_LOAD_RENDER))
+			if (cjk_face)
+				FT_Set_Pixel_Sizes(cjk_face, 0, size);
+			FT_Face f = face_for(cp);
+
+			if (!f)
 				return NULL;
 			g->size = size;
 			g->cp = cp;
-			g->w = face->glyph->bitmap.width;
-			g->h = face->glyph->bitmap.rows;
-			g->left = face->glyph->bitmap_left;
-			g->top = face->glyph->bitmap_top;
-			g->adv = face->glyph->advance.x >> 6;
+			g->w = f->glyph->bitmap.width;
+			g->h = f->glyph->bitmap.rows;
+			g->left = f->glyph->bitmap_left;
+			g->top = f->glyph->bitmap_top;
+			g->adv = f->glyph->advance.x >> 6;
 			g->bits = malloc(g->w * g->h + 1);
 			for (int y = 0; y < g->h; y++)
-				memcpy(g->bits + y * g->w, face->glyph->bitmap.buffer +
-				       y * face->glyph->bitmap.pitch, g->w);
+				memcpy(g->bits + y * g->w, f->glyph->bitmap.buffer +
+				       y * f->glyph->bitmap.pitch, g->w);
 			return g;
 		}
 	}
@@ -374,7 +391,8 @@ static struct {
 	int keys[GX_INPUTS]; /* -K: the keyboard and mouse mode's, by input of keys.h */
 	int check_updates;   /* update.c, when the launcher starts */
 	int hires;           /* 1080p on a TV; not: gx's -l */
-} settings = { 0, 1, 1, { 0 }, 1, 1 };
+	int language;        /* -1: auto, else GX_LANG_* */
+} settings = { 0, 1, 1, { 0 }, 1, 1, -1 };
 
 static void load_settings(void)
 {
@@ -400,6 +418,8 @@ static void load_settings(void)
 			settings.check_updates = !!atoi(v);
 		else if (!strcmp(line, "hires"))
 			settings.hires = !!atoi(v);
+		else if (!strcmp(line, "language"))
+			settings.language = gx_lang_from_code(v);   /* -1: auto, or unknown */
 		else if (!strncmp(line, "key_", 4))
 			for (int i = 0; i < GX_INPUTS; i++)
 				if (!strcmp(line + 4, gx_inputs[i].setting))
@@ -415,10 +435,11 @@ static void save_settings(void)
 
 	if (!f)
 		return;
-	fprintf(f, "diagnostics=%d\nasync_disk=%d\npriorities=%d\ncheck_updates=%d\nhires=%d\n",
+	const char *lang = settings.language >= 0 ? gx_lang_code(settings.language) : NULL;
+
+	fprintf(f, "diagnostics=%d\nasync_disk=%d\npriorities=%d\ncheck_updates=%d\nhires=%d\nlanguage=%s\n",
 		settings.diagnostics, settings.async_disk, settings.priorities, settings.check_updates,
-		settings.hires);
-	for (int i = 0; i < GX_INPUTS; i++)
+		settings.hires, lang ? lang : "auto");	for (int i = 0; i < GX_INPUTS; i++)
 		fprintf(f, "key_%s=%d\n", gx_inputs[i].setting, settings.keys[i]);
 	fclose(f);
 }
@@ -433,9 +454,9 @@ static int ask(const char *header, const char *hint, const char *initial, char *
 	if (R_FAILED(swkbdCreate(&kbd, 0)))
 		return 0;
 	swkbdConfigMakePresetDefault(&kbd);
-	swkbdConfigSetType(&kbd, SwkbdType_Normal);
-	swkbdConfigSetHeaderText(&kbd, header);
-	swkbdConfigSetGuideText(&kbd, hint);
+	swkbdConfigSetType(&kbd, gx_swkbd_type());
+	swkbdConfigSetHeaderText(&kbd, gx_tr(header));
+	swkbdConfigSetGuideText(&kbd, gx_tr(hint));
 	if (initial)
 		swkbdConfigSetInitialText(&kbd, initial);
 	rc = swkbdShow(&kbd, out, len);
@@ -476,7 +497,7 @@ static int start_browser(void)
 {
 	if (R_FAILED(envSetNextLoad(SELF, SELF " --browser"))) {
 		remove(APP_DIR "/launch.txt");
-		snprintf(launch_error, sizeof(launch_error), "the loader cannot start the browser");
+		snprintf(launch_error, sizeof(launch_error), "%s", gx_tr("the loader cannot start the browser"));
 		return -1;
 	}
 	return 0;
@@ -537,7 +558,7 @@ static int launch(const char *url, int tv)
 	if (!f || fputs(out, f) < 0) {
 		if (f)
 			fclose(f);
-		snprintf(launch_error, sizeof(launch_error), "cannot write launch.txt");
+		snprintf(launch_error, sizeof(launch_error), "%s", gx_tr("cannot write launch.txt"));
 		return -1;
 	}
 	fclose(f);
@@ -618,7 +639,7 @@ static void delete_download(int i)
 	if (i < 0 || i >= download_count)
 		return;
 	snprintf(path, sizeof(path), DOWNLOADS_DIR "/%s", downloads[i].name);
-	say(remove(path) ? "Could not delete it" : "Deleted");
+	say(remove(path) ? gx_tr("Could not delete it") : gx_tr("Deleted"));
 	load_downloads();
 	if (focus >= download_count)
 		focus = download_count ? download_count - 1 : 0;
@@ -785,7 +806,7 @@ static void draw_home(void)
 	/* The clock, as Android's home screen has. */
 	snprintf(s, sizeof(s), "%02d:%02d", tm->tm_hour, tm->tm_min);
 	text(W / 2, 190, 110, TEXT, CENTER, s);
-	snprintf(s, sizeof(s), "%s, %s %d", days[tm->tm_wday], months[tm->tm_mon], tm->tm_mday);
+	snprintf(s, sizeof(s), gx_tr("%s, %s %d"), gx_tr(days[tm->tm_wday]), gx_tr(months[tm->tm_mon]), tm->tm_mday);
 	text(W / 2, 240, 28, TEXT_DIM, CENTER, s);
 
 	/* The search bar. */
@@ -797,7 +818,7 @@ static void draw_home(void)
 	circle(b.x + 44, b.y + 32, 12, TEXT_DIM);
 	circle(b.x + 44, b.y + 32, 8, SURFACE_HI);
 	line(b.x + 52, b.y + 40, b.x + 62, b.y + 50, 5, TEXT_DIM);
-	text(b.x + 84, b.y + 46, 26, TEXT_DIM, LEFT, "Search or type a web address");
+	text(b.x + 84, b.y + 46, 26, TEXT_DIM, LEFT, gx_tr("Search or type a web address"));
 
 	/* The apps. */
 	for (int i = 0; i < APPS; i++) {
@@ -809,18 +830,20 @@ static void draw_home(void)
 		draw_app_icon(i, cx, cy);
 		int size = 24;
 
-		while (size > 16 && text_width(app_names[i], size) > SPAN - 6)
+		const char *name = gx_tr(app_names[i]);
+
+		while (size > 16 && text_width(name, size) > SPAN - 6)
 			size--;
-		text(cx, a.y + 150, size, focus == i + 1 ? TEXT : TEXT_DIM, CENTER, app_names[i]);
+		text(cx, a.y + 150, size, focus == i + 1 ? TEXT : TEXT_DIM, CENTER, name);
 	}
 }
 
 /* Settings: rows, some under a heading. */
-enum { S_KEYS, S_UPDATES, S_CHECK, S_HIRES, S_DIAG, S_DISK, S_PRIO, S_CLEAR, S_EXPORT, S_IMPORT, S_RESET, ROWS };
+enum { S_KEYS, S_UPDATES, S_CHECK, S_LANG, S_HIRES, S_DIAG, S_DISK, S_PRIO, S_CLEAR, S_EXPORT, S_IMPORT, S_RESET, ROWS };
 
 /* Where the rows are on the page of the settings, which is taller than the
  * screen: it scrolls so that the row with the focus is seen. */
-static const int settings_top[ROWS] = { 156, 288, 368, 500, 632, 712, 792, 924, 1004, 1084, 1164 };
+static const int settings_top[ROWS] = { 156, 288, 368, 448, 580, 712, 792, 872, 1004, 1084, 1164, 1244 };
 static int settings_scroll;
 
 static int row_y(int i)
@@ -863,39 +886,56 @@ static void draw_settings(void)
 	/* The bar at the top: back, title. */
 	line(64, 88, 82, 70, 5, TEXT);
 	line(64, 88, 82, 106, 5, TEXT);
-	text(104, 100, 36, TEXT, LEFT, "Settings");
+	text(104, 100, 36, TEXT, LEFT, gx_tr("Settings"));
 	if (follow_focus && settings_top[focus] + 78 - settings_scroll > SETTINGS_BOTTOM)
 		settings_scroll = settings_top[focus] + 78 - SETTINGS_BOTTOM;
 	if (follow_focus && settings_top[focus] - 40 - settings_scroll < SETTINGS_TOP)
 		settings_scroll = settings_top[focus] - 40 - SETTINGS_TOP > 0 ? settings_top[focus] - 40 - SETTINGS_TOP : 0;
 
-	text(192, row_y(S_KEYS) - 14, 20, ACCENT, LEFT, "Controls");
-	row(S_KEYS, "Keyboard & mouse keys", "What the pad's buttons are in that mode of the + menu");
+	text(192, row_y(S_KEYS) - 14, 20, ACCENT, LEFT, gx_tr("Controls"));
+	row(S_KEYS, gx_tr("Keyboard & mouse keys"), gx_tr("What the pad's buttons are in that mode of the + menu"));
 	line(1064, row_y(S_KEYS) + 26, 1078, row_y(S_KEYS) + 40, 4, TEXT_DIM);
 	line(1064, row_y(S_KEYS) + 54, 1078, row_y(S_KEYS) + 40, 4, TEXT_DIM);
 
-	text(192, row_y(S_UPDATES) - 14, 20, ACCENT, LEFT, "Updates");
-	row(S_UPDATES, "Check for updates", "When the launcher starts, on github.com/" UPDATE_REPO);
+	text(192, row_y(S_UPDATES) - 14, 20, ACCENT, LEFT, gx_tr("Updates"));
+	{
+		char sub[160];
+		snprintf(sub, sizeof(sub), "%s%s", gx_tr("When the launcher starts, on github.com/"), UPDATE_REPO);
+		row(S_UPDATES, gx_tr("Check for updates"), sub);
+	}
 	switch_widget(1024, row_y(S_UPDATES) + 21, settings.check_updates);
-	row(S_CHECK, "Check now", "Chromium NX " GX_VERSION);
+	row(S_CHECK, gx_tr("Check now"), "Chromium NX " GX_VERSION);
 
-	text(192, row_y(S_HIRES) - 14, 20, ACCENT, LEFT, "Screen");
-	row(S_HIRES, "1080p on a TV", "Sharper in the dock; 720p is faster");
+	{
+		/* Auto, then each language by its own name, in table order. */
+		const char *sub = settings.language >= 0 ? gx_lang_label(settings.language) : gx_tr("Auto");
+
+		row(S_LANG, gx_tr("Language"), sub);
+		line(1064, row_y(S_LANG) + 26, 1078, row_y(S_LANG) + 40, 4, TEXT_DIM);
+		line(1064, row_y(S_LANG) + 54, 1078, row_y(S_LANG) + 40, 4, TEXT_DIM);
+	}
+
+	text(192, row_y(S_HIRES) - 14, 20, ACCENT, LEFT, gx_tr("Screen"));
+	row(S_HIRES, gx_tr("1080p on a TV"), gx_tr("Sharper in the dock; 720p is faster"));
 	switch_widget(1024, row_y(S_HIRES) + 21, settings.hires);
 
-	text(192, row_y(S_DIAG) - 14, 20, ACCENT, LEFT, "Advanced");
-	row(S_DIAG, "Diagnostics", "Profiler and network errors in chromium-nx.log");
+	text(192, row_y(S_DIAG) - 14, 20, ACCENT, LEFT, gx_tr("Advanced"));
+	row(S_DIAG, gx_tr("Diagnostics"), gx_tr("Profiler and network errors in chromium-nx.log"));
 	switch_widget(1024, row_y(S_DIAG) + 21, settings.diagnostics);
-	row(S_DISK, "Background disk reads", "The SD card is read without stopping other work");
+	row(S_DISK, gx_tr("Background disk reads"), gx_tr("The SD card is read without stopping other work"));
 	switch_widget(1024, row_y(S_DISK) + 21, settings.async_disk);
-	row(S_PRIO, "Thread priorities", "Display, video and sound go before page scripts");
+	row(S_PRIO, gx_tr("Thread priorities"), gx_tr("Display, video and sound go before page scripts"));
 	switch_widget(1024, row_y(S_PRIO) + 21, settings.priorities);
 
-	text(192, row_y(S_CLEAR) - 14, 20, ACCENT, LEFT, "Data");
-	row(S_CLEAR, "Clear browsing data", "Cookies, history, cache and logins");
-	row(S_EXPORT, "Export profile", "Browsing data, settings and sites, to " BACKUP_SHOWN);
-	row(S_IMPORT, "Import profile", "What was exported, in place of what there is now");
-	row(S_RESET, "Reset settings", "These settings and the keys as they first were");
+	text(192, row_y(S_CLEAR) - 14, 20, ACCENT, LEFT, gx_tr("Data"));
+	row(S_CLEAR, gx_tr("Clear browsing data"), gx_tr("Cookies, history, cache and logins"));
+	{
+		char sub[256];
+		snprintf(sub, sizeof(sub), "%s%s", gx_tr("Browsing data, settings and sites, to "), BACKUP_SHOWN);
+		row(S_EXPORT, gx_tr("Export profile"), sub);
+	}
+	row(S_IMPORT, gx_tr("Import profile"), gx_tr("What was exported, in place of what there is now"));
+	row(S_RESET, gx_tr("Reset settings"), gx_tr("These settings and the keys as they first were"));
 
 	/* The rows that went under the title or the hints are covered. */
 	background_band(0, SETTINGS_TOP);
@@ -903,7 +943,7 @@ static void draw_settings(void)
 	status_bar();
 	line(64, 88, 82, 70, 5, TEXT);
 	line(64, 88, 82, 106, 5, TEXT);
-	text(104, 100, 36, TEXT, LEFT, "Settings");
+	text(104, 100, 36, TEXT, LEFT, gx_tr("Settings"));
 	text(W - 40, 98, 20, TEXT_DIM, RIGHT,
 	     "Chromium NX " GX_VERSION "  \xC2\xB7  Chromium 156 on Linux (LKL)");
 }
@@ -918,17 +958,17 @@ static void draw_keys(void)
 {
 	line(64, 88, 82, 70, 5, TEXT);
 	line(64, 88, 82, 106, 5, TEXT);
-	text(104, 100, 36, TEXT, LEFT, "Keyboard & mouse keys");
+	text(104, 100, 36, TEXT, LEFT, gx_tr("Keyboard & mouse keys"));
 	for (int i = 0; i < GX_INPUTS; i++) {
 		struct spot s = key_spot(i);
 		int changed = settings.keys[i] != gx_inputs[i].default_key;
 
 		if (focus == i && !picking)
 			rrect(s.x, s.y, s.w, s.h, 16, SURFACE_HI);
-		text(s.x + 24, s.y + 31, 22, TEXT_DIM, LEFT, gx_inputs[i].name);
-		text(s.x + s.w - 24, s.y + 31, 22, changed ? ACCENT : TEXT, RIGHT, gx_key_name(settings.keys[i]));
+		text(s.x + 24, s.y + 31, 22, TEXT_DIM, LEFT, gx_tr(gx_inputs[i].name));
+		text(s.x + s.w - 24, s.y + 31, 22, changed ? ACCENT : TEXT, RIGHT, gx_tr(gx_key_name(settings.keys[i])));
 	}
-	text(W / 2, 666, 18, TEXT_DIM, CENTER, "The right stick is the mouse and + opens the menu: those stay.");
+	text(W / 2, 666, 18, TEXT_DIM, CENTER, gx_tr("The right stick is the mouse and + opens the menu: those stay."));
 }
 
 /* The key picker: every key of keys.h in a grid. */
@@ -947,15 +987,17 @@ static void draw_picker(void)
 		for (int x = 0; x < W; x++)
 			blend(x, y, RGB(0, 0, 0), 140);
 	rrect(84, 70, W - 168, 590, 28, SURFACE);
-	snprintf(title, sizeof(title), "Key for %s", gx_inputs[focus].name);
+	snprintf(title, sizeof(title), gx_tr("Key for %s"), gx_tr(gx_inputs[focus].name));
 	text(116, 130, 30, TEXT, LEFT, title);
 	for (int i = 0; i < GX_KEY_COUNT; i++) {
 		struct spot s = pick_spot(i);
 		int current = gx_keys[i].code == settings.keys[focus];
 
+		const char *key = gx_tr(gx_keys[i].name);
+
 		rrect(s.x, s.y, s.w, s.h, 14, i == pick_focus ? ACCENT : SURFACE_HI);
-		text(s.x + s.w / 2, s.y + 27, strlen(gx_keys[i].name) > 5 ? 17 : 20,
-		     i == pick_focus ? ACCENT_DARK : current ? ACCENT : TEXT, CENTER, gx_keys[i].name);
+		text(s.x + s.w / 2, s.y + 27, strlen(key) > 5 ? 17 : 20,
+		     i == pick_focus ? ACCENT_DARK : current ? ACCENT : TEXT, CENTER, key);
 	}
 }
 
@@ -1019,10 +1061,10 @@ static void draw_downloads(void)
 {
 	line(64, 88, 82, 70, 5, TEXT);
 	line(64, 88, 82, 106, 5, TEXT);
-	text(104, 100, 36, TEXT, LEFT, "Downloads");
+	text(104, 100, 36, TEXT, LEFT, gx_tr("Downloads"));
 	text(W - 40, 98, 20, TEXT_DIM, RIGHT, "/switch/chromium-nx/Downloads");
 	if (!download_count) {
-		text(W / 2, 360, 26, TEXT_DIM, CENTER, "Nothing downloaded yet");
+		text(W / 2, 360, 26, TEXT_DIM, CENTER, gx_tr("Nothing downloaded yet"));
 		return;
 	}
 	if (follow_focus && focus < download_scroll)
@@ -1119,7 +1161,7 @@ static void clean_copy(char *out, size_t room, const char *in)
 			*p = ' ';
 }
 
-/* The sites as tiles, as the home screen's: "Add a site" first. */
+/* The sites as tiles, as the home screen's: gx_tr("Add a site") first. */
 static struct spot site_tile(int i)
 {
 	int x0 = (W - SITE_COLS * SITE_SPAN) / 2;
@@ -1163,7 +1205,7 @@ static void draw_sites(void)
 {
 	line(64, 88, 82, 70, 5, TEXT);
 	line(64, 88, 82, 106, 5, TEXT);
-	text(104, 100, 36, TEXT, LEFT, "My sites");
+	text(104, 100, 36, TEXT, LEFT, gx_tr("My sites"));
 	if (follow_focus && focus / SITE_COLS < site_scroll)
 		site_scroll = focus / SITE_COLS;
 	if (follow_focus && focus / SITE_COLS >= site_scroll + SITE_ROWS)
@@ -1181,7 +1223,7 @@ static void draw_sites(void)
 			circle(cx, cy, 48, SURFACE);
 			line(cx, cy - 20, cx, cy + 20, 6, ACCENT);
 			line(cx - 20, cy, cx + 20, cy, 6, ACCENT);
-			text(cx, t.y + 150, 22, focus == i ? TEXT : TEXT_DIM, CENTER, "Add a site");
+			text(cx, t.y + 150, 22, focus == i ? TEXT : TEXT_DIM, CENTER, gx_tr("Add a site"));
 			continue;
 		}
 		const struct site *s = &sites[i - 1];
@@ -1196,14 +1238,14 @@ static void draw_sites(void)
 		const struct site *s = &sites[focus - 1];
 		char about[700];
 
-		snprintf(about, sizeof(about), "%s%s%s  \xC2\xB7  %s", s->url, s->full ? "  \xC2\xB7  Full screen" : "",
-			 s->portrait ? "  \xC2\xB7  Portrait" : "", mode_names[s->mode]);
+		snprintf(about, sizeof(about), "%s%s%s  \xC2\xB7  %s", s->url, s->full ? gx_tr("  ·  Full screen") : "",
+			 s->portrait ? gx_tr("  ·  Portrait") : "", gx_tr(mode_names[s->mode]));
 		text(W / 2, 664, 18, TEXT_DIM, CENTER, fit(about, 18, 1100));
 	} else if (!site_count) {
 		text(W / 2, 664, 18, TEXT_DIM, CENTER,
-		     "Your own pages, each opened full screen or not, with the controls you choose");
+		     gx_tr("Your own pages, each opened full screen or not, with the controls you choose"));
 	} else if (!focus) {
-		text(W / 2, 664, 18, TEXT_DIM, CENTER, "X, or a finger held on a site, to edit it");
+		text(W / 2, 664, 18, TEXT_DIM, CENTER, gx_tr("X, or a finger held on a site, to edit it"));
 	}
 }
 
@@ -1221,11 +1263,10 @@ static void draw_site_edit(void)
 {
 	line(64, 88, 82, 70, 5, TEXT);
 	line(64, 88, 82, 106, 5, TEXT);
-	text(104, 100, 36, TEXT, LEFT, edit_index >= 0 ? "Edit a site" : "Add a site");
+	text(104, 100, 36, TEXT, LEFT, edit_index >= 0 ? gx_tr("Edit a site") : gx_tr("Add a site"));
 	for (int i = 0; i < edit_rows(); i++) {
 		struct spot r = edit_row(i);
-		static const char *const titles[] = { "Name", "Address", "Full screen", "Controls", "Screen", "Save",
-						      "Delete" };
+		static const char *const titles[] = { "Name", "Address", "Full screen", "Controls", "Screen", "Save", "Delete" };
 
 		if (focus == i)
 			rrect(r.x, r.y, r.w, r.h, 18, i == E_SAVE ? ACCENT : SURFACE_HI);
@@ -1233,32 +1274,33 @@ static void draw_site_edit(void)
 			rrect(r.x, r.y, r.w, r.h, 18, SURFACE);
 		if (i >= E_SAVE) {
 			text(r.x + r.w / 2, r.y + 45, 26, i == E_DELETE ? RGB(0xF2, 0x8B, 0x82) :
-							  focus == i ? ACCENT_DARK : TEXT, CENTER, titles[i]);
+							  focus == i ? ACCENT_DARK : TEXT, CENTER, gx_tr(titles[i]));
 			continue;
 		}
-		text(r.x + 32, r.y + 45, 26, TEXT, LEFT, titles[i]);
+		text(r.x + 32, r.y + 45, 26, TEXT, LEFT, gx_tr(titles[i]));
 		switch (i) {
 		case E_NAME:
 			text(r.x + r.w - 32, r.y + 45, 22, editing.name[0] ? TEXT : TEXT_DIM, RIGHT,
-			     editing.name[0] ? fit(editing.name, 22, 600) : "A to type it");
+			     editing.name[0] ? fit(editing.name, 22, 600) : gx_tr("A to type it"));
 			break;
 		case E_URL:
 			text(r.x + r.w - 32, r.y + 45, 22, editing.url[0] ? TEXT : TEXT_DIM, RIGHT,
-			     editing.url[0] ? fit(editing.url, 22, 640) : "A to type it");
+			     editing.url[0] ? fit(editing.url, 22, 640) : gx_tr("A to type it"));
 			break;
 		case E_FULL:
 			switch_widget(r.x + r.w - 96, r.y + 17, editing.full);
 			break;
 		case E_MODE: {
-			char s[48];
+			char s[80];
+			const char *mode = gx_tr(mode_names[editing.mode]);
 
-			snprintf(s, sizeof(s), "< %s >", mode_names[editing.mode]);
+			snprintf(s, sizeof(s), "< %s >", mode);
 			text(r.x + r.w - 32, r.y + 45, 22, ACCENT, RIGHT, s);
 			break;
 		}
 		case E_SCREEN:
 			text(r.x + r.w - 32, r.y + 45, 22, ACCENT, RIGHT,
-			     editing.portrait ? "< Portrait >" : "< Landscape >");
+			     editing.portrait ? gx_tr("< Portrait >") : gx_tr("< Landscape >"));
 			break;
 		}
 	}
@@ -1317,11 +1359,11 @@ static void draw_help(void)
 	for (int i = 0; i < HELP_COUNT; i++) {
 		if (help_lines[i].heading) {
 			y += i ? 58 : 40;
-			text(160, y, 22, ACCENT, LEFT, help_lines[i].a);
+			text(160, y, 22, ACCENT, LEFT, gx_tr(help_lines[i].a));
 		} else {
 			y += 36;
-			text(180, y, 21, TEXT, LEFT, help_lines[i].a);
-			text(440, y, 20, TEXT_DIM, LEFT, help_lines[i].b);
+			text(180, y, 21, TEXT, LEFT, gx_tr(help_lines[i].a));
+			text(440, y, 20, TEXT_DIM, LEFT, gx_tr(help_lines[i].b));
 		}
 	}
 	background_band(0, SETTINGS_TOP);
@@ -1329,7 +1371,7 @@ static void draw_help(void)
 	status_bar();
 	line(64, 88, 82, 70, 5, TEXT);
 	line(64, 88, 82, 106, 5, TEXT);
-	text(104, 100, 36, TEXT, LEFT, "Help");
+	text(104, 100, 36, TEXT, LEFT, gx_tr("Help"));
 }
 
 /* ---------- scrolling by touch ---------- */
@@ -1390,38 +1432,40 @@ static void draw_dialog(void)
 			blend(x, y, RGB(0, 0, 0), 140);
 	rrect(340, 230, 600, 290, 28, SURFACE);
 	if (dialog == DIALOG_DELETE_SITE) {
-		text(W / 2, 300, 32, TEXT, CENTER, "Delete this site?");
+		text(W / 2, 300, 32, TEXT, CENTER, gx_tr("Delete this site?"));
 		text(W / 2, 350, 22, TEXT_DIM, CENTER, fit(editing.name, 22, 520));
-		text(W / 2, 382, 22, TEXT_DIM, CENTER, "It goes from My sites.");
+		text(W / 2, 382, 22, TEXT_DIM, CENTER, gx_tr("It goes from My sites."));
 	} else if (dialog == DIALOG_DELETE) {
-		text(W / 2, 300, 32, TEXT, CENTER, "Delete this file?");
+		text(W / 2, 300, 32, TEXT, CENTER, gx_tr("Delete this file?"));
 		snprintf(s, sizeof(s), "%s", focus < download_count ? fit(downloads[focus].name, 22, 520) : "");
 		text(W / 2, 350, 22, TEXT_DIM, CENTER, s);
-		text(W / 2, 382, 22, TEXT_DIM, CENTER, "It is deleted from the SD card.");
+		text(W / 2, 382, 22, TEXT_DIM, CENTER, gx_tr("It is deleted from the SD card."));
 	} else if (dialog == DIALOG_IMPORT) {
-		text(W / 2, 300, 32, TEXT, CENTER, "Import the profile?");
-		text(W / 2, 350, 22, TEXT_DIM, CENTER, "Browsing data, settings and sites now here");
-		text(W / 2, 382, 22, TEXT_DIM, CENTER, "are replaced by those of the backup.");
+		text(W / 2, 300, 32, TEXT, CENTER, gx_tr("Import the profile?"));
+		text(W / 2, 350, 22, TEXT_DIM, CENTER, gx_tr("Browsing data, settings and sites now here"));
+		text(W / 2, 382, 22, TEXT_DIM, CENTER, gx_tr("are replaced by those of the backup."));
 	} else if (dialog == DIALOG_EXPORT) {
-		text(W / 2, 300, 32, TEXT, CENTER, "Replace the backup?");
-		text(W / 2, 350, 22, TEXT_DIM, CENTER, "There is one already in " BACKUP_SHOWN ".");
-		text(W / 2, 382, 22, TEXT_DIM, CENTER, "It is replaced by what there is now.");
+		char sub[300];
+		snprintf(sub, sizeof(sub), "%s%s.", gx_tr("There is one already in "), BACKUP_SHOWN);
+		text(W / 2, 300, 32, TEXT, CENTER, gx_tr("Replace the backup?"));
+		text(W / 2, 350, 22, TEXT_DIM, CENTER, sub);
+		text(W / 2, 382, 22, TEXT_DIM, CENTER, gx_tr("It is replaced by what there is now."));
 	} else if (dialog == DIALOG_RESET) {
-		text(W / 2, 300, 32, TEXT, CENTER, "Reset the settings?");
-		text(W / 2, 350, 22, TEXT_DIM, CENTER, "Settings and keys go back to their defaults.");
-		text(W / 2, 382, 22, TEXT_DIM, CENTER, "Browsing data and sites are kept.");
+		text(W / 2, 300, 32, TEXT, CENTER, gx_tr("Reset the settings?"));
+		text(W / 2, 350, 22, TEXT_DIM, CENTER, gx_tr("Settings and keys go back to their defaults."));
+		text(W / 2, 382, 22, TEXT_DIM, CENTER, gx_tr("Browsing data and sites are kept."));
 	} else {
-		text(W / 2, 300, 32, TEXT, CENTER, "Clear browsing data?");
-		text(W / 2, 350, 22, TEXT_DIM, CENTER, "Cookies, history, cache and logins are deleted.");
-		text(W / 2, 382, 22, TEXT_DIM, CENTER, "This cannot be undone.");
+		text(W / 2, 300, 32, TEXT, CENTER, gx_tr("Clear browsing data?"));
+		text(W / 2, 350, 22, TEXT_DIM, CENTER, gx_tr("Cookies, history, cache and logins are deleted."));
+		text(W / 2, 382, 22, TEXT_DIM, CENTER, gx_tr("This cannot be undone."));
 	}
 	for (int i = 0; i < 2; i++) {
 		struct spot b = dialog_spot(i);
 
 		rrect(b.x, b.y, b.w, b.h, 28, dialog_focus == i ? (i ? RGB(0xF2, 0x8B, 0x82) : ACCENT) : SURFACE_HI);
 		text(b.x + b.w / 2, b.y + 37, 24, dialog_focus == i ? ACCENT_DARK : TEXT, CENTER,
-		     !i ? "Cancel" : dialog == DIALOG_CLEAR ? "Clear" : dialog == DIALOG_IMPORT ? "Import" :
-		     dialog == DIALOG_EXPORT ? "Replace" : dialog == DIALOG_RESET ? "Reset" : "Delete");
+		     !i ? gx_tr("Cancel") : dialog == DIALOG_CLEAR ? gx_tr("Clear") : dialog == DIALOG_IMPORT ? gx_tr("Import") :
+		     dialog == DIALOG_EXPORT ? gx_tr("Replace") : dialog == DIALOG_RESET ? gx_tr("Reset") : gx_tr("Delete"));
 	}
 }
 
@@ -1513,8 +1557,8 @@ static int update_tick(void)
 		} else if (upd_manual) {
 			char s[200];
 
-			snprintf(s, sizeof(s), "No release found (%s)", us.error[0] ? us.error : "no connection");
-			say(us.latest[0] ? "Chromium NX is up to date" : s);
+			snprintf(s, sizeof(s), gx_tr("No release found (%s)"), us.error[0] ? us.error : gx_tr("no connection"));
+			say(us.latest[0] ? gx_tr("Chromium NX is up to date") : s);
 		}
 	}
 	if (upd == UD_PROGRESS) {
@@ -1522,7 +1566,7 @@ static int update_tick(void)
 			return 1;
 		if (us.state == UPDATE_IMAGE_DONE) {
 			upd = UD_NONE;
-			say("Chromium's image is ready");
+			say(gx_tr("Chromium's image is ready"));
 		} else if (us.state == UPDATE_FAILED) {
 			upd = UD_ERROR;
 		}
@@ -1537,12 +1581,12 @@ static void check_now(void)
 	if (us.state == UPDATE_CHECKING) {
 		/* The check of the start is still going: its answer is said. */
 		upd_manual = 1;
-		say("Checking for updates...");
+		say(gx_tr("Checking for updates..."));
 		return;
 	}
 	upd_manual = 1;
 	upd_prompted = 0;
-	say("Checking for updates...");
+	say(gx_tr("Checking for updates..."));
 	update_check();
 }
 
@@ -1565,36 +1609,40 @@ static void draw_update(void)
 	rrect(220, 190, 840, 350, 28, SURFACE);
 	switch (upd) {
 	case UD_UPDATE:
-		snprintf(s, sizeof(s), "Chromium NX %s is available", us.latest);
+		snprintf(s, sizeof(s), gx_tr("Chromium NX %s is available"), us.latest);
 		text(W / 2, 262, 32, TEXT, CENTER, s);
-		snprintf(s, sizeof(s), "You have %s. To download: %s.", GX_VERSION, megabytes(us.update_bytes));
+		snprintf(s, sizeof(s), gx_tr("You have %s. To download: %s."), GX_VERSION, megabytes(us.update_bytes));
 		text(W / 2, 318, 22, TEXT_DIM, CENTER, s);
-		text(W / 2, 352, 22, TEXT_DIM, CENTER, "Your profile, settings and downloads are kept.");
-		upd_button(0, "Later");
-		upd_button(1, "Update");
+		text(W / 2, 352, 22, TEXT_DIM, CENTER, gx_tr("Your profile, settings and downloads are kept."));
+		upd_button(0, gx_tr("Later"));
+		upd_button(1, gx_tr("Update"));
 		break;
 	case UD_IMAGE:
 		text(W / 2, 262, 32, TEXT, CENTER,
-		     upd_missing ? "Chromium's image is missing" : "Chromium's image is not this version's");
-		text(W / 2, 312, 22, TEXT_DIM, CENTER,
-		     "Chromium NX " GX_VERSION " needs " UPDATE_IMAGE " from its release:");
+		     upd_missing ? gx_tr("Chromium's image is missing") : gx_tr("Chromium's image is not this version's"));
+		{
+			char need[200];
+			snprintf(need, sizeof(need), "%s%s%s%s%s", gx_tr("Chromium NX "), GX_VERSION,
+				 gx_tr(" needs "), UPDATE_IMAGE, gx_tr(" from its release:"));
+			text(W / 2, 312, 22, TEXT_DIM, CENTER, need);
+		}
 		text(W / 2, 344, 22, TEXT, CENTER, "github.com/" UPDATE_REPO "/releases/tag/v" GX_VERSION);
 		if (us.image_bytes) {
-			snprintf(s, sizeof(s), "Download it now (%s), or put it in /switch/chromium-nx.",
+			snprintf(s, sizeof(s), gx_tr("Download it now (%s), or put it in /switch/chromium-nx."),
 				 megabytes(us.image_bytes));
 			text(W / 2, 384, 20, TEXT_DIM, CENTER, s);
-			upd_button(0, "Later");
-			upd_button(1, "Download");
+			upd_button(0, gx_tr("Later"));
+			upd_button(1, gx_tr("Download"));
 		} else {
-			text(W / 2, 384, 20, TEXT_DIM, CENTER, "Put it in /switch/chromium-nx on the SD card.");
-			upd_button(1, "OK");
+			text(W / 2, 384, 20, TEXT_DIM, CENTER, gx_tr("Put it in /switch/chromium-nx on the SD card."));
+			upd_button(1, gx_tr("OK"));
 		}
 		break;
 	case UD_PROGRESS: {
 		uint64_t total = us.total ? us.total : 1;
 
-		text(W / 2, 262, 32, TEXT, CENTER, us.state != UPDATE_DOWNLOADING ? "Getting ready" :
-						   us.total && us.done >= us.total ? "Checking" : "Downloading");
+		text(W / 2, 262, 32, TEXT, CENTER, us.state != UPDATE_DOWNLOADING ? gx_tr("Getting ready") :
+						   us.total && us.done >= us.total ? gx_tr("Checking") : gx_tr("Downloading"));
 		text(W / 2, 306, 22, TEXT_DIM, CENTER, us.file);
 		rrect(320, 340, 640, 16, 8, SURFACE_HI);
 		if (us.done)
@@ -1602,28 +1650,28 @@ static void draw_update(void)
 					(int)(640 * (us.done > total ? total : us.done) / total), 16, 8, ACCENT);
 		snprintf(s, sizeof(s), "%s of %s", megabytes(us.done), megabytes(us.total));
 		text(W / 2, 400, 22, TEXT_DIM, CENTER, s);
-		upd_button(1, "Stop");
+		upd_button(1, gx_tr("Stop"));
 		break;
 	}
 	case UD_ERROR:
-		text(W / 2, 262, 32, TEXT, CENTER, "Not updated");
+		text(W / 2, 262, 32, TEXT, CENTER, gx_tr("Not updated"));
 		text(W / 2, 320, 22, TEXT_DIM, CENTER, us.error);
-		upd_button(1, "OK");
+		upd_button(1, gx_tr("OK"));
 		break;
 	}
 }
 
 static void draw_hints(void)
 {
-	const char *h = dialog ? "A  Select     B  Cancel" :
-			picking ? "A  Choose     B  Cancel" :
-			screen == HOME ? "A  Open     X  Settings     +  Exit" :
-			screen == KEYS ? "A  Change     Y  Reset all     B  Back" :
-			screen == DOWNLOADS ? (download_count ? "A  Delete     B  Back" : "B  Back") :
-			screen == SITES ? (focus ? "A  Open     X  Edit     B  Back" : "A  Add     B  Back") :
-			screen == SITE_EDIT ? "A  Change     B  Cancel" :
-			screen == HELP ? "B  Back" :
-			"A  Change     B  Back     +  Exit";
+	const char *h = dialog ? gx_tr("A  Select     B  Cancel") :
+			picking ? gx_tr("A  Choose     B  Cancel") :
+			screen == HOME ? gx_tr("A  Open     X  Settings     +  Exit") :
+			screen == KEYS ? gx_tr("A  Change     Y  Reset all     B  Back") :
+			screen == DOWNLOADS ? (download_count ? gx_tr("A  Delete     B  Back") : gx_tr("B  Back")) :
+			screen == SITES ? (focus ? gx_tr("A  Open     X  Edit     B  Back") : gx_tr("A  Add     B  Back")) :
+			screen == SITE_EDIT ? gx_tr("A  Change     B  Cancel") :
+			screen == HELP ? gx_tr("B  Back") :
+			gx_tr("A  Change     B  Back     +  Exit");
 
 	text(W / 2, H - 18, 20, TEXT_DIM, CENTER, h);
 }
@@ -1642,7 +1690,7 @@ static void draw_starting(void)
 {
 	background();
 	draw_app_icon(0, W / 2, H / 2 - 40);
-	text(W / 2, H / 2 + 70, 28, TEXT, CENTER, "Starting Chromium...");
+	text(W / 2, H / 2 + 70, 28, TEXT, CENTER, gx_tr("Starting Chromium..."));
 }
 
 /* ---------- input ---------- */
@@ -1670,17 +1718,20 @@ static void clear_data(void)
 		fsFsDeleteFile(fs, "/switch/chromium-nx/.gx-links");
 	if (!remove(APP_DIR "/profile.ext4"))
 		cleared = 1;
-	say(cleared ? "Browsing data cleared" : "Nothing to clear");
+	say(cleared ? gx_tr("Browsing data cleared") : gx_tr("Nothing to clear"));
 }
 
 static void reset_settings(void)
 {
+	int lang = settings.language;
+
 	memset(&settings, 0, sizeof(settings));
 	settings.async_disk = settings.priorities = settings.hires = settings.check_updates = 1;
+	settings.language = lang;   /* the interface language is kept */
 	for (int i = 0; i < GX_INPUTS; i++)
 		settings.keys[i] = gx_inputs[i].default_key;
 	save_settings();
-	say("Settings reset");
+	say(gx_tr("Settings reset"));
 }
 
 /* Export and import: the files copied a piece at a time, a frame's worth
@@ -1765,7 +1816,7 @@ static void start_job(int importing)
 		mkdir(BACKUP_DIR, 0777);
 	job.buffer = malloc(COPY_CHUNK);
 	if (!job.buffer) {
-		say("Not enough memory");
+		say(gx_tr("Not enough memory"));
 		return;
 	}
 	job.active = 1;
@@ -1778,7 +1829,9 @@ static void job_step(void)
 
 	for (int pieces = 0; job.active && pieces < 16; pieces++) {
 		if (job.file >= BACKUP_FILES) {
-			job_end(job.importing ? "Profile imported" : "Profile exported to " BACKUP_SHOWN);
+			char said[300];
+			snprintf(said, sizeof(said), "%s%s", gx_tr("Profile exported to "), BACKUP_SHOWN);
+			job_end(job.importing ? gx_tr("Profile imported") : said);
 			return;
 		}
 		job_path(from, sizeof(from), 0, job.file);
@@ -1793,14 +1846,14 @@ static void job_step(void)
 				continue;
 			}
 			if (!(job.out = fopen(part, "wb"))) {
-				job_end("Cannot write to the SD card");
+				job_end(gx_tr("Cannot write to the SD card"));
 				return;
 			}
 		}
 		size_t n = fread(job.buffer, 1, COPY_CHUNK, job.in);
 
 		if (n && fwrite(job.buffer, 1, n, job.out) != n) {
-			job_end("Cannot write to the SD card (is it full?)");
+			job_end(gx_tr("Cannot write to the SD card (is it full?)"));
 			return;
 		}
 		job.done += n;
@@ -1812,13 +1865,13 @@ static void job_step(void)
 			if (fclose(job.out) || failed) {
 				job.out = NULL;
 				remove(part);
-				job_end(failed ? "Cannot read a file" : "Cannot write to the SD card");
+				job_end(failed ? gx_tr("Cannot read a file") : gx_tr("Cannot write to the SD card"));
 				return;
 			}
 			job.out = NULL;
 			remove(to);
 			if (rename(part, to)) {
-				job_end("Cannot write to the SD card");
+				job_end(gx_tr("Cannot write to the SD card"));
 				return;
 			}
 			job.file++;
@@ -1836,7 +1889,7 @@ static void draw_job(void)
 		for (int x = 0; x < W; x++)
 			blend(x, y, RGB(0, 0, 0), 140);
 	rrect(220, 210, 840, 290, 28, SURFACE);
-	text(W / 2, 282, 32, TEXT, CENTER, job.importing ? "Importing the profile" : "Exporting the profile");
+	text(W / 2, 282, 32, TEXT, CENTER, job.importing ? gx_tr("Importing the profile") : gx_tr("Exporting the profile"));
 	text(W / 2, 326, 22, TEXT_DIM, CENTER, job.file < BACKUP_FILES ? backup_files[job.file] : "");
 	rrect(320, 360, 640, 16, 8, SURFACE_HI);
 	if (job.done)
@@ -1859,7 +1912,7 @@ static int activate(void)
 			screen = SITES;
 			focus = 0;
 			follow_focus = 1;
-			say("Site deleted");
+			say(gx_tr("Site deleted"));
 		} else if (dialog_focus && dialog == DIALOG_IMPORT) {
 			start_job(1);
 		} else if (dialog_focus && dialog == DIALOG_EXPORT) {
@@ -1891,11 +1944,11 @@ static int activate(void)
 	if (screen == SITE_EDIT) {
 		switch (focus) {
 		case E_NAME:
-			if (ask("Name", "The site's name", editing.name, in, sizeof(in)))
+			if (ask(gx_tr("Name"), gx_tr("The site's name"), editing.name, in, sizeof(in)))
 				clean_copy(editing.name, sizeof(editing.name), in);
 			break;
 		case E_URL:
-			if (ask("Address", "https://...", editing.url[0] ? editing.url : NULL, in, sizeof(in))) {
+			if (ask(gx_tr("Address"), "https://...", editing.url[0] ? editing.url : NULL, in, sizeof(in))) {
 				char url[600];
 
 				snprintf(url, sizeof(url), "%s%s", strstr(in, "://") ? "" : "https://", in);
@@ -1913,11 +1966,11 @@ static int activate(void)
 			break;
 		case E_SAVE:
 			if (!editing.name[0] || !editing.url[0]) {
-				say("A site needs a name and an address");
+				say(gx_tr("A site needs a name and an address"));
 				break;
 			}
 			if (edit_index < 0 && site_count >= MAX_SITES) {
-				say("There is no room for more sites");
+				say(gx_tr("There is no room for more sites"));
 				break;
 			}
 			if (edit_index < 0)
@@ -1962,7 +2015,7 @@ static int activate(void)
 		follow_focus = 1;
 		switch (focus - 1) {
 		case -1:
-			if (ask("Search", "Search or type a web address", NULL, in, sizeof(in))) {
+			if (ask(gx_tr("Search"), gx_tr("Search or type a web address"), NULL, in, sizeof(in))) {
 				to_url(in, go_url, sizeof(go_url));
 				return GO;
 			}
@@ -2016,6 +2069,12 @@ static int activate(void)
 	case S_CHECK:
 		check_now();
 		return NONE;
+	case S_LANG: {
+		/* Auto -> each language -> Auto (-1). */
+		settings.language = settings.language >= GX_LANG_COUNT - 1 ? -1 : settings.language + 1;
+		gx_lang_set(settings.language);
+		break;
+	}
 	case S_HIRES:
 		settings.hires = !settings.hires;
 		break;
@@ -2045,7 +2104,9 @@ static int activate(void)
 			dialog = DIALOG_IMPORT;
 			dialog_focus = 0;
 		} else {
-			say("No backup in " BACKUP_SHOWN);
+			char msg[200];
+			snprintf(msg, sizeof(msg), "%s%s", gx_tr("No backup in "), BACKUP_SHOWN);
+			say(msg);
 		}
 		return NONE;
 	case S_RESET:
@@ -2302,6 +2363,9 @@ int launcher_main(int argc, char **argv)
 		result = launch("", 0) ? QUIT : GO;
 		goto out;
 	}
+		/* The console's CJK font; the standard one has no Chinese glyphs. */
+	if (R_SUCCEEDED(plGetSharedFontByType(&font, gx_cjk_font_type())))
+		FT_New_Memory_Face(ft, font.address, font.size, 0, &cjk_face);
 	load_icon();
 	framebufferCreate(&fb, nwindowGetDefault(), PW, PH, PIXEL_FORMAT_RGBA_8888, 2);
 	framebufferMakeLinear(&fb);
@@ -2363,7 +2427,7 @@ int launcher_main(int argc, char **argv)
 			for (int i = 0; i < GX_INPUTS; i++)
 				settings.keys[i] = gx_inputs[i].default_key;
 			save_settings();
-			say("Keys reset");
+			say(gx_tr("Keys reset"));
 		}
 		if ((down & HidNpadButton_X) && screen == SITES && !dialog)
 			edit_site(focus);
@@ -2467,6 +2531,8 @@ out:
 		free(glyphs[i].bits);
 	if (face)
 		FT_Done_Face(face);
+	if (cjk_face)
+		FT_Done_Face(cjk_face);
 	if (ft)
 		FT_Done_FreeType(ft);
 	psmExit();

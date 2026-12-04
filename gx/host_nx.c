@@ -61,6 +61,7 @@
 #include "video.h"
 #include "overlay.h"
 #include "keys.h"
+#include "lang.h"
 #include <math.h>
 
 /* Where everything is on the SD card: the root image next to the program, the
@@ -3681,7 +3682,8 @@ static int ask_text(const char *guide, const char *initial, char *out, size_t ro
 	if (R_FAILED(rc))
 		return 0;
 	swkbdConfigMakePresetDefault(&keyboard);
-	swkbdConfigSetGuideText(&keyboard, guide);
+	swkbdConfigSetType(&keyboard, gx_swkbd_type());
+	swkbdConfigSetGuideText(&keyboard, gx_tr(guide));
 	swkbdConfigSetInitialText(&keyboard, initial);
 	rc = swkbdShow(&keyboard, out, room);
 	swkbdClose(&keyboard);
@@ -5047,6 +5049,7 @@ static void run(void *arg)
 {
 	static char *guest_env[] = {
 		"PATH=/bin:/usr/bin", "HOME=/root", "LD_LIBRARY_PATH=/lib", "TMPDIR=/tmp",
+		"LANG=C.UTF-8",   /* replaced with the interface language below */
 		/* A browser's H.264 goes to the console's decoder (guest/video.c);
 		 * a root without the library says so and goes on. */
 		"LD_PRELOAD=/lib/libgxvideo.so",
@@ -5056,6 +5059,10 @@ static void run(void *arg)
 	struct __lkl__kernel_timespec now = { .tv_sec = time(NULL) };
 	long params[6] = { LKL_CLOCK_REALTIME, (long)&now };
 	int ret, net_id = -1, disk_id = -1, profile_id = -1;
+	const char *locale = gx_chromium_locale();
+
+	if (locale)
+		guest_env[4] = (char *)locale;
 
 	host_log("gx: starting the kernel (%s)\n", strchr(experiment, 'h') ? KERNEL_ARGS_NOHZ : KERNEL_ARGS);
 	/* Where LKL's virtio devices tell the kernel they exist. */
@@ -5720,6 +5727,16 @@ int main(int argc, char **argv)
 		}
 		if (theme == ColorSetId_Dark)
 			guest_argv[guest_argc++] = "--force-dark-mode";
+	}
+	/* Chromium's UI and navigator.language follow the interface language. */
+	{
+		const char *lang = gx_chromium_lang();
+
+		if (lang && guest_argc + 2 < MAX_ARGS) {
+			static char arg[32];
+			snprintf(arg, sizeof(arg), "--lang=%s", lang);
+			guest_argv[guest_argc++] = arg;
+		}
 	}
 	/* On a TV (the console in its dock), 1080p: the screen is made
 	 * 1920 x 1080 (gl_screen()) and Chromium is told to draw at one and a

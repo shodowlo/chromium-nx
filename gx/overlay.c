@@ -24,6 +24,7 @@
 #include <sys/stat.h>
 #include "overlay.h"
 #include "keys.h"
+#include "lang.h"
 #include "wl.h"
 
 /* The screen as the page has it, in the window's units: landscape or
@@ -151,8 +152,19 @@ static void switch_widget(int x, int y, int on)
 /* ---------- text ---------- */
 
 static FT_Library ft;
-static FT_Face face;
+static FT_Face face, cjk_face;
 static int have_font = -1;   /* not tried yet */
+
+/* The face that can draw cp. FT_Load_Char() succeeds with a .notdef glyph
+ * for missing characters, so check the index first. */
+static FT_Face face_for(uint32_t cp)
+{
+	if (FT_Get_Char_Index(face, cp) && !FT_Load_Char(face, cp, FT_LOAD_RENDER))
+		return face;
+	if (cjk_face && FT_Get_Char_Index(cjk_face, cp) && !FT_Load_Char(cjk_face, cp, FT_LOAD_RENDER))
+		return cjk_face;
+	return NULL;
+}
 
 struct glyph {
 	int size;
@@ -160,17 +172,20 @@ struct glyph {
 	int w, h, left, top, adv;
 	unsigned char *bits;
 };
-#define GLYPHS 512
+#define GLYPHS 4096
 static struct glyph glyphs[GLYPHS];
 
 static int font(void)
 {
 	PlFontData data;
 
-	if (have_font < 0)
+	if (have_font < 0) {
 		have_font = R_SUCCEEDED(plInitialize(PlServiceType_User)) &&
 			    R_SUCCEEDED(plGetSharedFontByType(&data, PlSharedFontType_Standard)) &&
 			    !FT_Init_FreeType(&ft) && !FT_New_Memory_Face(ft, data.address, data.size, 0, &face);
+		if (have_font && R_SUCCEEDED(plGetSharedFontByType(&data, gx_cjk_font_type())))
+			FT_New_Memory_Face(ft, data.address, data.size, 0, &cjk_face);
+	}
 	return have_font;
 }
 
@@ -187,21 +202,24 @@ static struct glyph *glyph(uint32_t cp, int size)
 			return g;
 		if (!g->size) {
 			FT_Set_Pixel_Sizes(face, 0, size);
-			if (FT_Load_Char(face, cp, FT_LOAD_RENDER))
+			if (cjk_face)
+				FT_Set_Pixel_Sizes(cjk_face, 0, size);
+			FT_Face f = face_for(cp);
+
+			if (!f)
 				return NULL;
-			g->bits = malloc(face->glyph->bitmap.width * face->glyph->bitmap.rows + 1);
+			g->bits = malloc(f->glyph->bitmap.width * f->glyph->bitmap.rows + 1);
 			if (!g->bits)
 				return NULL;
 			g->size = size;
 			g->cp = cp;
-			g->w = face->glyph->bitmap.width;
-			g->h = face->glyph->bitmap.rows;
-			g->left = face->glyph->bitmap_left;
-			g->top = face->glyph->bitmap_top;
-			g->adv = face->glyph->advance.x >> 6;
+			g->w = f->glyph->bitmap.width;
+			g->h = f->glyph->bitmap.rows;
+			g->left = f->glyph->bitmap_left;
+			g->top = f->glyph->bitmap_top;
+			g->adv = f->glyph->advance.x >> 6;
 			for (int y = 0; y < g->h; y++)
-				memcpy(g->bits + y * g->w, face->glyph->bitmap.buffer + y * face->glyph->bitmap.pitch,
-				       g->w);
+				memcpy(g->bits + y * g->w, f->glyph->bitmap.buffer + y * f->glyph->bitmap.pitch, g->w);
 			return g;
 		}
 	}
@@ -354,59 +372,59 @@ static void draw(void)
 	rrect(x, y, PANEL_W, h, 28, SURFACE);
 	text(x + 44, y + 54, 30, TEXT, LEFT, "Chromium NX");
 
-	row(R_FULL_SCREEN, "Full screen", full_screen ? "The page fills the screen" : "With the address bar");
+	row(R_FULL_SCREEN, gx_tr("Full screen"), full_screen ? gx_tr("The page fills the screen") : gx_tr("With the address bar"));
 	switch_widget(x + PANEL_W - 44 - 64, row_y(R_FULL_SCREEN) + 11, full_screen);
-	row(R_SCREEN, "Screen", wl_portrait() ? "Hold the console turned, its left side up" : "As the console is held");
-	text(x + PANEL_W - 44, row_y(R_SCREEN) + 38, 22, ACCENT, RIGHT, wl_portrait() ? "< Portrait >" : "< Landscape >");
+	row(R_SCREEN, gx_tr("Screen"), wl_portrait() ? gx_tr("Hold the console turned, its left side up") : gx_tr("As the console is held"));
+	text(x + PANEL_W - 44, row_y(R_SCREEN) + 38, 22, ACCENT, RIGHT, wl_portrait() ? gx_tr("< Portrait >") : gx_tr("< Landscape >"));
 	static const char *const mode_text[][2] = {
 		{ "Touch, and the pad for links", "< Browser >" },
 		{ "The pad is a keyboard and a mouse", "< Keyboard & mouse >" },
 		{ "The pad is a game controller for the page", "< Controller >" },
 	};
 
-	row(R_CONTROLS, "Controls", mode_text[mode][0]);
-	text(x + PANEL_W - 44, row_y(R_CONTROLS) + 38, 22, ACCENT, RIGHT, mode_text[mode][1]);
-	row(R_KEYBOARD, "Keyboard", "Type text into the page");
+	row(R_CONTROLS, gx_tr("Controls"), gx_tr(mode_text[mode][0]));
+	text(x + PANEL_W - 44, row_y(R_CONTROLS) + 38, 22, ACCENT, RIGHT, gx_tr(mode_text[mode][1]));
+	row(R_KEYBOARD, gx_tr("Keyboard"), gx_tr("Type text into the page"));
 	/* Shorter when the panel is narrow (portrait): its buttons take room. */
-	row(R_CLIPBOARD, "Clipboard",
-	    W < 900 ? "Copy, or paste at the cursor" : "Copy what is selected, paste where the text cursor is");
+	row(R_CLIPBOARD, gx_tr("Clipboard"),
+	    W < 900 ? gx_tr("Copy, or paste at the cursor") : gx_tr("Copy what is selected, paste where the text cursor is"));
 	for (int i = 0; i < 2; i++) {
 		int bx = x + PANEL_W - 44 - (2 - i) * 120 + 10, by = row_y(R_CLIPBOARD) + 12;
 		int on = focus == R_CLIPBOARD && clip_focus == i;
 
 		rrect(bx, by, 110, 36, 18, on ? ACCENT : BUTTON);
-		text(bx + 55, by + 25, 20, on ? ACCENT_DARK : TEXT, CENTER, i ? "Paste" : "Copy");
+		text(bx + 55, by + 25, 20, on ? ACCENT_DARK : TEXT, CENTER, i ? gx_tr("Paste") : gx_tr("Copy"));
 	}
-	row(R_QUIT, "Leave", FIRST_QUIT_BUTTON ? "Close Chromium NX" :
-			     W < 900 ? "To the launcher, or close" : "Back to the launcher, or close Chromium NX");
+	row(R_QUIT, gx_tr("Leave"), FIRST_QUIT_BUTTON ? gx_tr("Close Chromium NX") :
+			     W < 900 ? gx_tr("To the launcher, or close") : gx_tr("Back to the launcher, or close Chromium NX"));
 	for (int i = FIRST_QUIT_BUTTON; i < 2; i++) {
 		int bx = x + PANEL_W - 44 - (2 - i) * 120 + 10, by = row_y(R_QUIT) + 12;
 		int on = focus == R_QUIT && quit_focus == i;
 
 		rrect(bx, by, 110, 36, 18, on ? ACCENT : BUTTON);
-		text(bx + 55, by + 25, 20, on ? ACCENT_DARK : TEXT, CENTER, i ? "Quit" : "Launcher");
+		text(bx + 55, by + 25, 20, on ? ACCENT_DARK : TEXT, CENTER, i ? gx_tr("Quit") : gx_tr("Launcher"));
 	}
 
 	if (mode == OVERLAY_KEYBOARD_MOUSE) {
 		int gy = row_y(ROWS) + 24;
 
-		text(x + 44, gy, 20, ACCENT, LEFT, W < 900 ? "Keyboard & mouse (launcher's settings)" :
-						 "Keyboard & mouse (change them in the launcher's settings)");
+		text(x + 44, gy, 20, ACCENT, LEFT, W < 900 ? gx_tr("Keyboard & mouse (launcher's settings)") :
+						 gx_tr("Keyboard & mouse (change them in the launcher's settings)"));
 		for (int i = 0; i < HELP_ITEMS; i++) {
 			int cx = x + 40 + i % HELP_COLUMNS * (W < 900 ? 300 : 236);
 			int cy = gy + 34 + i / HELP_COLUMNS * HELP_LINE;
 
-			text(cx, cy, 16, TEXT_DIM, LEFT, i ? gx_inputs[i - 1].name : "R stick");
-			text(cx + 110, cy, 16, TEXT, LEFT, i ? gx_key_name(bindings[i - 1]) : "Mouse");
+			text(cx, cy, 16, TEXT_DIM, LEFT, i ? gx_tr(gx_inputs[i - 1].name) : gx_tr("R stick"));
+			text(cx + 110, cy, 16, TEXT, LEFT, i ? gx_tr(gx_key_name(bindings[i - 1])) : gx_tr("Mouse"));
 		}
 	} else if (mode == OVERLAY_CONTROLLER) {
 		int gy = row_y(ROWS) + 24;
 
-		text(x + 44, gy, 20, ACCENT, LEFT, "Controller");
+		text(x + 44, gy, 20, ACCENT, LEFT, gx_tr("Controller"));
 		for (int i = 0; i < CONTROLLER_LINES; i++)
-			text(x + 44, gy + 34 + i * HELP_LINE, 18, TEXT_DIM, LEFT, controller_help[i]);
+			text(x + 44, gy + 34 + i * HELP_LINE, 18, TEXT_DIM, LEFT, gx_tr(controller_help[i]));
 	}
-	text(x + PANEL_W / 2, y + h - 24, 18, TEXT_DIM, CENTER, "A  Select        B / +  Close");
+	text(x + PANEL_W / 2, y + h - 24, 18, TEXT_DIM, CENTER, gx_tr("A  Select        B / +  Close"));
 
 	/* Handed over: the other buffer is the next to draw in. */
 	__atomic_store_n(&shown, pixels, __ATOMIC_SEQ_CST);
@@ -580,14 +598,14 @@ static void draw_picker(void)
 
 	begin_picture();
 	rrect(x, y, w, h, 28, SURFACE);
-	text(x + 36, y + 52, 30, TEXT, LEFT, "Choose a file");
+	text(x + 36, y + 52, 30, TEXT, LEFT, gx_tr("Choose a file"));
 	text(x + 36, y + 86, 18, TEXT_DIM, LEFT, fit(pick_dir + 5, 18, w - 72));
 	if (pick_focus < pick_scroll)
 		pick_scroll = pick_focus;
 	if (pick_focus >= pick_scroll + rows)
 		pick_scroll = pick_focus - rows + 1;
 	if (!entry_count)
-		text(x + w / 2, y + 200, 22, TEXT_DIM, CENTER, "This folder is empty");
+		text(x + w / 2, y + 200, 22, TEXT_DIM, CENTER, gx_tr("This folder is empty"));
 	for (int i = pick_scroll; i < entry_count && i < pick_scroll + rows; i++) {
 		int ry = y + 110 + (i - pick_scroll) * PICK_ROW;
 		const struct entry *e = &entries[i];
@@ -602,7 +620,7 @@ static void draw_picker(void)
 			rrect(x + 40, ry + 12, 20, 28, 3, TEXT_DIM);
 		}
 		text(x + 80, ry + 34, 22, TEXT, LEFT,
-		     fit(strcmp(e->name, "..") ? e->name : "Up a folder", 22, w - (e->folder ? 140 : 260)));
+		     fit(strcmp(e->name, "..") ? e->name : gx_tr("Up a folder"), 22, w - (e->folder ? 140 : 260)));
 		if (!e->folder) {
 			if (e->size < 1024)
 				snprintf(size, sizeof(size), "%lld B", e->size);
@@ -613,7 +631,7 @@ static void draw_picker(void)
 			text(x + w - 40, ry + 34, 18, TEXT_DIM, RIGHT, size);
 		}
 	}
-	text(x + w / 2, y + h - 24, 18, TEXT_DIM, CENTER, "A  Open        B  Up a folder        +  Cancel");
+	text(x + w / 2, y + h - 24, 18, TEXT_DIM, CENTER, gx_tr("A  Open        B  Up a folder        +  Cancel"));
 	__atomic_store_n(&shown, pixels, __ATOMIC_SEQ_CST);
 	__atomic_add_fetch(&serial, 1, __ATOMIC_SEQ_CST);
 }
