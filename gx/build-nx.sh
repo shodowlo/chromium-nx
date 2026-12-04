@@ -208,7 +208,7 @@ CFLAGS="-g -O2 -Wall -ffunction-sections $ARCH $PLATFORM -DGX_ARENA_SIZE=$ARENA 
 	-I$LIBNX/include -I$PORTLIBS/include -I$PORTLIBS/include/freetype2 -I$OUT/include -I$SRC/nx -I$SRC \
 	-iquote $OUT/lkl"
 objs=
-for f in "$SRC"/tramp.S "$SRC"/nx/exception.S "$SRC"/gmem.c "$SRC"/gelf.c "$SRC"/gsys.c "$SRC"/nat.c "$SRC"/cdp.c "$SRC"/wl.c "$SRC"/glwin.c "$SRC"/video.c "$SRC"/overlay.c "$SRC"/hostfs_nx.c "$SRC"/host_nx.c \
+for f in "$SRC"/tramp.S "$SRC"/nx/exception.S "$SRC"/gmem.c "$SRC"/gelf.c "$SRC"/gsys.c "$SRC"/nat.c "$SRC"/cdp.c "$SRC"/wl.c "$SRC"/glwin.c "$SRC"/video.c "$SRC"/overlay.c "$SRC"/lang.c "$SRC"/hostfs_nx.c "$SRC"/host_nx.c \
 	"$OUT"/gl_table.c "$OUT"/profile_gz.c "$SRC"/../nro/source/nx_host.c "$OUT"/lkl/iomem.c "$OUT"/lkl/jmp_buf.c \
 	"$OUT"/lkl/utils.c "$OUT"/lkl/virtio.c "$OUT"/lkl/virtio_net.c "$OUT"/lkl/virtio_blk.c \
 	"$OUT"/lkl/net.c "$OUT"/lkl/fs.c; do
@@ -249,7 +249,8 @@ ${CROSS}g++ -specs=$LIBNX/switch.specs -g $ARCH -Wl,-Map,"$OUT/gx.map" -Wl,--wra
 	$GL_LINK -lcurl -lfreetype -lharfbuzz -lfreetype -lbz2 -lpng -lturbojpeg -lz \
 	$NX_LINK -lm -o "$OUT/gx.elf"
 nacptool --create "Chromium NX" "shodowlo" "$VERSION" "$OUT/gx.nacp"
-elf2nro "$OUT/gx.elf" "$OUT/chromium-nx.nro" --nacp="$OUT/gx.nacp" --icon="$SRC/nx/icon.jpg"
+elf2nro "$OUT/gx.elf" "$OUT/chromium-nx.nro" --nacp="$OUT/gx.nacp" --icon="$SRC/nx/icon.jpg" \
+	--romfsdir="$SRC/romfs"
 
 # What the browser is started with on the console, on top of
 # chromium-full.cmd (build-chromium.sh):
@@ -297,6 +298,9 @@ for log in "$APP"/*.log; do
 done
 rm -rf "$DIST"
 mkdir -p "$APP"
+# Editable translation copies; they override the ones in the NRO.
+mkdir -p "$APP/lang"
+cp "$SRC"/romfs/lang/*.txt "$APP/lang/"
 # The tile opens chromium-nx.nro (chromium-nx2.nro on the Switch 2, its name
 # in the releases too: gx/launcher/update.h): the launcher, then the browser.
 cp "$OUT/chromium-nx.nro" "$APP/chromium-nx$SFX.nro"

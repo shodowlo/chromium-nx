@@ -42,6 +42,7 @@
 #include <dirent.h>
 #include "update.h"
 #include "../version.h"
+#include "../lang.h"
 
 #define APP_DIR "sdmc:/switch/chromium-nx"
 /* Where the releases are: <server><repository>/releases/. A test build is
@@ -326,7 +327,7 @@ static void start(void (*fn)(void *))
 	    R_SUCCEEDED(threadStart(&worker)))
 		worker_started = 1;
 	else
-		fail("Cannot start");
+		fail(gx_tr("Cannot start"));
 }
 
 static void check(void *unused)
@@ -462,7 +463,7 @@ static int download(const struct manifest *m, const struct entry *e)
 		if (!(f = fopen(part, "ab")) || !(c = easy(url))) {
 			if (f)
 				fclose(f);
-			fail("Cannot write to the SD card");
+			fail(gx_tr("Cannot write to the SD card"));
 			return 0;
 		}
 		setvbuf(f, buffer, _IOFBF, sizeof(buffer));
@@ -484,15 +485,15 @@ static int download(const struct manifest *m, const struct entry *e)
 			rc = CURLE_WRITE_ERROR;
 	}
 	if (rc != CURLE_OK) {
-		fail(rc == CURLE_ABORTED_BY_CALLBACK && stalled ? "The connection stopped: try again, it will go on from there" :
-		     rc == CURLE_ABORTED_BY_CALLBACK ? "Download stopped: it will go on from there next time" :
-		     rc == CURLE_WRITE_ERROR ? "Cannot write to the SD card (is it full?)" :
-		     "Download failed: check the connection and try again");
+		fail(rc == CURLE_ABORTED_BY_CALLBACK && stalled ? gx_tr("The connection stopped: try again, it will go on from there") :
+		     rc == CURLE_ABORTED_BY_CALLBACK ? gx_tr("Download stopped: it will go on from there next time") :
+		     rc == CURLE_WRITE_ERROR ? gx_tr("Cannot write to the SD card (is it full?)") :
+		     gx_tr("Download failed: check the connection and try again"));
 		return 0;
 	}
 	if (!hash_file(part, sha) || strcmp(sha, e->sha)) {
 		remove(part);
-		fail("The downloaded file is damaged: try again");
+		fail(gx_tr("The downloaded file is damaged: try again"));
 		return 0;
 	}
 	done_before += e->size;
@@ -543,7 +544,7 @@ static void install_files(const struct manifest *m, const struct entry **files, 
 	for (int i = 0; i < count; i++) {
 		if (!install(files[i])) {
 			appletSetAutoSleepDisabled(false);
-			fail("Cannot replace the files on the SD card");
+			fail(gx_tr("Cannot replace the files on the SD card"));
 			return;
 		}
 		program |= !strcmp(files[i]->name, UPDATE_PROGRAM);
@@ -579,7 +580,7 @@ static void install_image(void *unused)
 
 	(void)unused;
 	if (!image) {
-		fail("No release of this version has an image");
+		fail(gx_tr("No release of this version has an image"));
 		return;
 	}
 	install_files(&current, &image, 1);
@@ -588,7 +589,7 @@ static void install_image(void *unused)
 void update_install_latest(void)
 {
 	if (!latest.ok) {
-		fail("No release found");
+		fail(gx_tr("No release found"));
 		return;
 	}
 	start(install_latest);
